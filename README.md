@@ -4,6 +4,8 @@
 
 云端工具仓库自带 `.agentctl/verify.json` 的 `tools` 配置，可运行 `python agentctl.py verify standard tools` 验证工具自身。迁移到 HOI4 项目时，仍须在那个项目建立自己的校验配置；`verify.example.json` 只是格式样例。
 
+在此云端工作区可用 `./cloud-run.sh brief` 或 `./cloud-run.sh verify standard tools`，它会把状态统一放在 `/workspace/shared/agent-collab-state`。迁移到 Windows 后按下文设置 `AGENT_STATE_DIR`，直接调用 `agentctl.py`。
+
 ## 三个命令
 
 ```sh

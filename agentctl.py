@@ -512,7 +512,8 @@ def tool_version(root: Path, check: dict) -> str | None:
         p = subprocess.run(argv, cwd=(root / check.get("cwd", ".")).resolve(),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5,
                            text=True, encoding="utf-8", errors="replace")
-        return redact(p.stdout.strip())[:500]
+        value = redact(p.stdout.strip())[:500]
+        return value if p.returncode == 0 and value else "版本无法取得"
     except (OSError, subprocess.TimeoutExpired):
         return "版本无法取得"
 
