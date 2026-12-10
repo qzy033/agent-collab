@@ -2,6 +2,8 @@
 
 2026-12-10。当前工作区是新建的 Linux 云端工作区，原本没有 Git 项目。用户选择先在云端建立可迁移的独立工具，之后接入本地环境。
 
+云端交付工作树为 `/workspace/agent-collab`，本地 Git 分支为 `main`，无远端。自检配置为 `.agentctl/verify.json`；从该工作树运行 `python agentctl.py verify standard tools` 已完成语法与 8 个离线验收用例。状态与验证报告保存在 `/workspace/shared/agent-collab-state`。
+
 | 已有能力和证据 | 复用或缺口 | 本地接入时准确路径或命令 |
 |---|---|---|
 | 附件为 v0.2 实施计划，已读正文 | 复用其 §4–7 的任务卡、快照、验证契约 | 本目录 `README.md`、`agentctl.py` |
