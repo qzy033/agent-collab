@@ -1,0 +1,22 @@
+{
+  "profiles": {
+    "tools": [
+      {
+        "id": "tools.syntax",
+        "level": "quick",
+        "argv": ["python", "-m", "py_compile", "agentctl.py"],
+        "cwd": ".",
+        "timeout": 15,
+        "version_argv": ["python", "--version"]
+      },
+      {
+        "id": "tools.tests",
+        "level": "standard",
+        "argv": ["python", "-m", "unittest", "discover", "-s", "tests", "-v"],
+        "cwd": ".",
+        "timeout": 90,
+        "version_argv": ["python", "--version"]
+      }
+    ]
+  }
+}
