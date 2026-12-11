@@ -4,12 +4,13 @@
       {
         "id": "loc.duplicates",
         "level": "standard",
-        "argv": ["python", "tools/validate_loc.py", "--root", "localisation"],
+        "argv": ["{python}", "tools/validate_loc.py", "--root", "localisation"],
         "cwd": ".",
         "timeout": 120,
         "pass_exit_codes": [0],
-        "version_argv": ["python", "tools/validate_loc.py", "--version"],
-        "diagnostic_regex": "(?P<path>[^:]+):(?P<line>\\d+): (?P<rule>[^:]+): (?P<key>.+)"
+        "fail_exit_codes": [1],
+        "version_argv": ["{python}", "tools/validate_loc.py", "--version"],
+        "diagnostic_regex": "(?P<path>.+?):(?P<line>\\d+): (?P<rule>[^:]+): (?P<key>.+)"
       },
       {
         "id": "loc.game_display",

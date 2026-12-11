@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 
 
 MAX_WATCH = 1024 * 1024
@@ -49,7 +50,9 @@ def git(cwd: Path, *args: str, allow_failure=False) -> bytes:
 
 
 def git_path(cwd: Path, flag: str) -> Path:
-    raw = git(cwd, "rev-parse", flag).decode("utf-8", "surrogateescape").strip()
+    raw = git(cwd, "rev-parse", flag).decode("utf-8", "surrogateescape").removesuffix("\n")
+    if os.name == "nt":
+        raw = raw.removesuffix("\r")
     p = Path(raw)
     return p.resolve() if p.is_absolute() else (cwd / p).resolve()
 
@@ -79,12 +82,25 @@ def state_root(common: Path) -> Path:
     return parent / "AgentCollab" / key
 
 
+def state_child(state: Path, *parts: str) -> Path:
+    child = state.joinpath(*parts)
+    if any(Path(part).anchor or ".." in Path(part).parts for part in parts):
+        raise UsageError("状态路径必须位于状态目录内")
+    if child.resolve() != state.resolve() / child.relative_to(state):
+        raise UsageError("状态路径被重定向: " + str(child))
+    return child
+
+
 def task_dir(state: Path, task: str) -> Path:
     reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
     if (not TASK_ID.fullmatch(task) or task in (".", "..") or task.endswith((".", " "))
             or task.split(".")[0].upper() in reserved):
         raise UsageError("任务 ID 只能是单一名称，不能含路径分隔符、控制字符或首尾句点")
-    return state / "tasks" / task
+    td = state / "tasks" / task
+    # Tasks may live below a shared state directory, but never follow a redirected task.
+    for path in (td.parent, td, td / "baseline", td / "start.json", td / "handoff.json", td / "TASK.md"):
+        state_child(state, *path.relative_to(state).parts)
+    return td
 
 
 def status_records(root: Path) -> list[dict]:
@@ -134,61 +150,94 @@ def resolve_watch(root: Path, value: str) -> tuple[str, Path]:
         rel = normalized.as_posix()
     except ValueError as exc:
         raise UsageError("--watch 指向工作树外: " + value) from exc
+    if any(os.path.normcase(part) == os.path.normcase(".git") for part in normalized.parts):
+        raise UsageError("--watch 只接受工作树文件")
     if rel == ".":
         raise UsageError("--watch 必须指向文件")
     # Keep the original path so a symlink is never copied as an ordinary file.
     return rel, raw
 
 
-def index_blob(root: Path, rel: str) -> str | None:
-    raw = git(root, "ls-files", "--stage", "-z", "--", rel)
-    matches = []
-    for row in raw.split(b"\0"):
-        if not row:
-            continue
-        meta, _, name = row.partition(b"\t")
-        if name.decode("utf-8", "surrogateescape") == rel:
-            fields = meta.split()
-            if len(fields) >= 3:
-                matches.append({"stage": fields[2].decode(), "blob": fields[1].decode()})
-    return matches[0]["blob"] if len(matches) == 1 and matches[0]["stage"] == "0" else None
+def index_entries(root: Path, paths: list[str]) -> dict:
+    entries = {}
+    # Limit argument length on Windows; literal pathspecs also support names like "[a]".
+    batch = []
+    length = 0
+    for rel in [*paths, None]:
+        if batch and (rel is None or length + len(rel) > 8000):
+            raw = git(root, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", *batch)
+            for row in raw.split(b"\0"):
+                if row:
+                    meta, name = row.split(b"\t", 1)
+                    key = os.path.normcase(name.decode("utf-8", "surrogateescape"))
+                    entries.setdefault(key, []).append(meta.decode("ascii"))
+            batch, length = [], 0
+        if rel is not None:
+            batch.append(rel)
+            length += len(rel) + 3
+    return entries
 
 
-def watch_entry(root: Path, rel: str, copy_to: Path | None = None) -> dict:
-    _, target = resolve_watch(root, rel)
-    item = {"path": rel, "index_blob": index_blob(root, rel)}
-    if target.is_symlink():
-        item["content"] = "not_compared_symlink"
-    elif not target.exists():
-        item["content"] = "missing"
-    elif not target.is_file():
-        item["content"] = "not_compared_non_regular"
-    elif target.stat().st_size > MAX_WATCH:
-        item["content"] = "not_compared_over_1MiB"
-    else:
-        data = target.read_bytes()
-        item.update({"content": "compared", "sha256": sha(data), "bytes": len(data)})
-        if copy_to is not None:
-            copy_to.parent.mkdir(parents=True, exist_ok=True)
-            with copy_to.open("xb") as f:
-                f.write(data)
-            item["baseline_file"] = copy_to.name
-    return item
+def watched_files(root: Path, paths: list[str], baseline: Path | None = None, expected=None) -> list[dict]:
+    index = index_entries(root, paths)
+    results = []
+    for rel in paths:
+        _, target = resolve_watch(root, rel)
+        stages = index.get(os.path.normcase(rel), [])
+        blob = stages[0].split()[1] if len(stages) == 1 and stages[0].endswith(" 0") else None
+        item = {"path": rel, "index_blob": blob, "index_entries": stages}
+        if target.is_symlink():
+            item["content"] = "not_compared_symlink"
+        elif not target.exists():
+            item["content"] = "missing"
+        elif not target.is_file():
+            item["content"] = "not_compared_non_regular"
+        elif target.stat().st_size > MAX_WATCH:
+            item["content"] = "not_compared_over_1MiB"
+        else:
+            with target.open("rb") as f:
+                data = f.read(MAX_WATCH + 1)
+            if len(data) > MAX_WATCH:
+                item["content"] = "not_compared_over_1MiB"
+            elif b"\0" in data:
+                item["content"] = "not_compared_binary"
+            else:
+                item.update(content="compared", sha256=sha(data), bytes=len(data))
+                if baseline is not None:
+                    if file_changed(expected[rel], item):
+                        raise OSError("中断或采集期间关注文件内容或索引已变，请重核 " + rel)
+                    dest = baseline / (sha(os.fsencode(rel)) + ".bin")
+                    if dest.is_symlink():
+                        raise UsageError("开工副本路径被重定向: " + str(dest))
+                    baseline.mkdir(exist_ok=True)
+                    # start.json is still incomplete. Bytes matching its original digest
+                    # can restore a copy truncated by an interrupted write.
+                    with atomic_output(dest, "wb") as f:
+                        f.write(data)
+                    item["baseline_file"] = dest.name
+        results.append(item)
+    return results
 
 
-def atomic_json(path: Path, obj: dict) -> None:
+@contextmanager
+def atomic_output(path: Path, mode: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-            f.write("\n")
+        options = {} if mode == "wb" else {"encoding": "utf-8", "newline": "\n"}
+        with os.fdopen(fd, mode, **options) as f:
+            yield f
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp, path)
     finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+        Path(temp).unlink(missing_ok=True)
+
+
+def atomic_json(path: Path, obj: dict) -> None:
+    with atomic_output(path, "w") as f:
+        json.dump(obj, f, ensure_ascii=True, indent=2)
+        f.write("\n")
 
 
 def read_json(path: Path) -> dict | None:
@@ -210,79 +259,143 @@ def initial_card(task: str) -> str:
             "下一步 ｜ <可直接开始的动作>\n")
 
 
+def task_record(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        record = read_json(path)
+        snap = record["snapshot"]
+        if not all(isinstance(snap[k], str) for k in ("worktree", "git_common_dir")):
+            raise ValueError
+        if not all(snap[k] is None or isinstance(snap[k], str) for k in ("head", "branch")):
+            raise ValueError
+        for row in snap["status"]:
+            if not (isinstance(row["path"], str) and len(row["xy"]) == 2):
+                raise ValueError
+        paths = record["watch_paths"]
+        if not isinstance(paths, list) or not all(isinstance(x, str) for x in paths):
+            raise ValueError
+        if path.name == "start.json" and record["phase"] not in ("complete", "incomplete"):
+            raise ValueError
+        field = "watch_initial" if record.get("phase") == "incomplete" else "watch"
+        entries = record[field]
+        if [x["path"] for x in entries] != paths or not all("content" in x and "index_blob" in x for x in entries):
+            raise ValueError
+        for x in entries:
+            if x["content"] == "compared" and not re.fullmatch(r"[0-9a-f]{64}", x["sha256"]):
+                raise ValueError
+        return record
+    except (UsageError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise OSError("快照记录不完整，请保留现场并复核 " + str(path)) from exc
+
+
+def assert_owner(record: dict, root: Path, common: Path) -> None:
+    snap = record["snapshot"]
+    if Path(snap["worktree"]) != root or Path(snap["git_common_dir"]) != common:
+        raise UsageError("任务 ID 已属于另一工作树: " + snap["worktree"])
+
+
+def watch_paths(root: Path, values: list[str]) -> list[str]:
+    paths = {}
+    for value in values:
+        path, _ = resolve_watch(root, value)
+        paths.setdefault(os.path.normcase(path), path)
+    return list(paths.values())
+
+
+def file_changed(old: dict, new: dict) -> bool:
+    # Older snapshots recorded stage-zero blobs only. Do not invent missing mode/stage evidence.
+    fields = ["content", "sha256", "index_blob"]
+    if "index_entries" in old:
+        fields.append("index_entries")
+    return any(old.get(k) != new.get(k) for k in fields)
+
+
+def check_copies(td: Path, entries: list[dict]) -> None:
+    for entry in entries:
+        if entry["content"] != "compared":
+            continue
+        name = entry.get("baseline_file", "")
+        if not re.fullmatch(r"[0-9a-f]{64}\.bin", name):
+            raise OSError("基线副本记录缺失: " + entry["path"])
+        file = state_child(td, "baseline", name)
+        if not file.is_file() or file.stat().st_size > MAX_WATCH or sha(file.read_bytes()) != entry["sha256"]:
+            raise OSError("基线副本缺失或与开工摘要不符: " + entry["path"])
+
+
 def checkpoint_start(root: Path, common: Path, state: Path, task: str, watched: list[str]) -> int:
     td = task_dir(state, task)
-    snap = snapshot(root, common)
-    requested = list(dict.fromkeys(resolve_watch(root, x)[0] for x in watched))
-    existing = read_json(td / "start.json")
-    if existing:
-        if existing["snapshot"]["worktree"] != str(root):
-            raise UsageError("任务 ID 已属于另一工作树: " + str(td))
-        if existing.get("phase") == "complete":
+    requested = watch_paths(root, watched)
+    existing = task_record(td / "start.json")
+    card = td / "TASK.md"
+    if existing is not None:
+        assert_owner(existing, root, common)
+        if existing["phase"] == "complete":
+            check_copies(td, existing["watch"])
+            if not card.is_file():
+                raise OSError("任务卡缺失，请从原需求恢复 " + str(card))
             print("已有开工基线，未覆盖:", td / "start.json")
             return 0
-        if existing["snapshot"]["head"] != snap["head"] or existing["snapshot"]["status"] != snap["status"]:
-            print("开工记录未完成且现场已变；请人工核对原始基线:", td, file=sys.stderr)
-            return 3
-        requested = existing["watch_paths"]
-        if existing.get("watch_initial") != [watch_entry(root, rel) for rel in requested]:
-            print("中断后关注文件内容或索引已变；请人工重核开工基线:", td, file=sys.stderr)
-            return 3
-    else:
-        td.mkdir(parents=True, exist_ok=True)
-        existing = {"phase": "incomplete", "snapshot": snap, "watch_paths": requested,
-                    "watch_initial": [watch_entry(root, rel) for rel in requested]}
+    snap = snapshot(root, common)
+    if existing is None:
+        initial = watched_files(root, requested)
         try:
-            with (td / "start.json").open("x", encoding="utf-8") as f:
-                json.dump(existing, f, ensure_ascii=False, indent=2)
+            td.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
-            raise UsageError("另一进程正在建立该任务基线")
-    entries = []
-    baseline = td / "baseline"
-    for rel in requested:
-        dest = baseline / (sha(rel.encode("utf-8", "surrogateescape")) + ".bin")
-        prior = dest.read_bytes() if dest.exists() else None
-        entry = watch_entry(root, rel, dest if prior is None else None)
-        expected = existing["watch_initial"][len(entries)]
-        if (entry["content"] != expected["content"] or entry.get("sha256") != expected.get("sha256")
-                or entry["index_blob"] != expected["index_blob"]):
-            print("采集期间关注文件已变；请人工重核开工基线:", rel, file=sys.stderr)
-            return 3
-        if prior is not None:
-            if entry.get("sha256") != sha(prior):
-                print("开工副本与当前文件不一致，需重核:", rel, file=sys.stderr)
-                return 3
-            entry["baseline_file"] = dest.name
-        entries.append(entry)
-    existing.update({"phase": "complete", "watch": entries})
-    atomic_json(td / "start.json", existing)
-    card = td / "TASK.md"
+            raise OSError("任务目录已存在但无开工记录，请复核 " + str(td))
+        existing = {"phase": "incomplete", "snapshot": snap, "watch_paths": requested, "watch_initial": initial}
+        atomic_json(td / "start.json", existing)
+    else:
+        if any(existing["snapshot"][k] != snap[k] for k in ("branch", "head", "status")):
+            raise OSError("开工记录未完成且现场已变，请人工重核基线 " + str(td))
+        requested = existing["watch_paths"]
+    entries = watched_files(root, requested, td / "baseline", {x["path"]: x for x in existing["watch_initial"]})
+    if any(file_changed(old, new) for old, new in zip(existing["watch_initial"], entries)):
+        raise OSError("中断或采集期间关注文件内容或索引已变，请重核 " + str(td))
+    check_copies(td, entries)
     try:
         with card.open("x", encoding="utf-8", newline="\n") as f:
             f.write(initial_card(task))
     except FileExistsError:
-        pass
+        if not card.is_file():
+            raise OSError("任务卡路径不是文件: " + str(card))
+    existing.update(phase="complete", watch=entries)
+    atomic_json(td / "start.json", existing)
     print("开工基线:", td / "start.json")
     print("任务卡:", card)
     return 0
 
 
+def resume_command(root: Path, state: Path, task: str) -> str:
+    invoke = [sys.executable, str(Path(__file__).resolve()), "brief", "--task", task, "--resume"]
+    if os.name == "nt":
+        def quote(value):
+            return "'" + str(value).replace("'", "''") + "'"
+        return ("Set-Location -LiteralPath " + quote(root) + "; $env:AGENT_STATE_DIR = " + quote(state)
+                + "; & " + " ".join(quote(x) for x in invoke))
+    return "cd " + shlex.quote(str(root)) + " && " + shlex.join(["env", "AGENT_STATE_DIR=" + str(state), *invoke])
+
+
 def checkpoint_handoff(root: Path, common: Path, state: Path, task: str, watched: list[str]) -> int:
     td = task_dir(state, task)
-    start = read_json(td / "start.json")
-    if not start or start.get("phase") != "complete":
+    start = task_record(td / "start.json")
+    if not start or start["phase"] != "complete":
         print("缺少完整开工基线；请先核对现场并运行 checkpoint start", file=sys.stderr)
         return 3
-    if start["snapshot"]["worktree"] != str(root):
-        raise UsageError("任务 ID 已属于另一工作树: " + str(td))
-    paths = list(dict.fromkeys(start["watch_paths"] + [resolve_watch(root, x)[0] for x in watched]))
-    handoff = {"snapshot": snapshot(root, common), "watch_paths": paths,
-               "watch": [watch_entry(root, rel) for rel in paths]}
+    assert_owner(start, root, common)
+    if not (td / "TASK.md").is_file():
+        raise OSError("交接缺少任务卡: " + str(td / "TASK.md"))
+    check_copies(td, start["watch"])
+    old = task_record(td / "handoff.json")
+    if old:
+        assert_owner(old, root, common)
+    paths = watch_paths(root, start["watch_paths"] + (old["watch_paths"] if old else []) + watched)
+    handoff = {"snapshot": snapshot(root, common), "watch_paths": paths, "watch": watched_files(root, paths)}
     atomic_json(td / "handoff.json", handoff)
-    invoke = [sys.executable, str(Path(__file__).resolve()), "brief", "--task", task, "--resume"]
-    call = subprocess.list2cmdline(invoke) if os.name == "nt" else shlex.join(invoke)
+    print("任务卡:", td / "TASK.md")
     print("交接快照:", td / "handoff.json")
-    print("接手指令: 在工作树", root, "读取", td / "TASK.md", "并运行:", call)
+    print("确认旧执行者已停写后，运行接手命令:")
+    print(resume_command(root, state, task))
     return 0
 
 
@@ -294,286 +407,417 @@ def committed_paths(root: Path, start_head: str | None, current_head: str | None
     p = subprocess.run(["git", "merge-base", "--is-ancestor", start_head, current_head], cwd=root)
     if p.returncode:
         return "历史分叉或基线不可解析，需复核", []
-    raw = git(root, "diff", "--name-only", "-z", start_head, current_head)
+    raw = git(root, "diff", "--no-renames", "--name-only", "-z", start_head, current_head, "--")
     return "可比", [x.decode("utf-8", "surrogateescape") for x in raw.split(b"\0") if x]
+
+
+def display_paths(label: str, items) -> None:
+    if not items:
+        return
+    print(f"{label}（显示 {min(12, len(items))}/{len(items)}）")
+    for item in items[:12]:
+        line = ascii(item) if any(ord(c) < 32 for c in item) else item
+        print(" ", line[:240] + ("…（已截断）" if len(line) > 240 else ""))
+
+
+def status_label(row: dict) -> str:
+    return row["xy"] + " " + row["path"] + (" ← " + row["from"] if "from" in row else "")
 
 
 def brief(root: Path, common: Path, state: Path, task: str | None, resume: bool) -> int:
     if resume and not task:
         raise UsageError("--resume 需要 --task ID")
     current = snapshot(root, common)
-    counts: dict[str, int] = {}
-    for row in current["status"]:
-        xy = row["xy"]
-        kind = "未跟踪" if xy == "??" else "冲突" if "U" in xy or xy in ("AA", "DD") else "其他修改"
-        counts[kind] = counts.get(kind, 0) + 1
     print("工作树:", root, "\nGit 公共目录:", common)
     print("分支:", current["branch"] or "(detached)", "\nHEAD:", current["head"] or "(无提交)")
-    print("工作区状态:", counts, "共", len(current["status"]), "项")
-    for row in current["status"][:12]:
-        print(" ", row["xy"], row["path"], "← " + row["from"] if "from" in row else "")
-    if len(current["status"]) > 12:
-        print(f"  显示 12/{len(current['status'])}；完整清单在 Git 状态中")
-    if not task:
+    td = task_dir(state, task) if task else None
+    start = task_record(td / "start.json") if td and resume else None
+    handoff = task_record(td / "handoff.json") if td and resume else None
+    for record in (start, handoff):
+        if record:
+            assert_owner(record, root, common)
+    drift = False
+    if handoff:
+        old = handoff["snapshot"]
+        if old["branch"] != current["branch"] or old["head"] != current["head"]:
+            print("交接后分支或 HEAD 漂移:", old["branch"], old["head"], "→", current["branch"], current["head"])
+            drift = True
+    counts = Counter()
+    for row in current["status"]:
+        xy = row["xy"]
+        if xy == "??":
+            counts["未跟踪"] += 1
+        elif "U" in xy or xy in ("AA", "DD"):
+            counts["冲突"] += 1
+        else:
+            if xy[0] != " ":
+                counts["暂存"] += 1
+            if xy[1] != " ":
+                counts["未暂存"] += 1
+    print("工作区状态:", dict(counts), "共", len(current["status"]), "项")
+    display_paths("当前路径", [status_label(row) for row in current["status"]])
+    if not td:
         return 0
-    td = task_dir(state, task)
     print("任务卡:", td / "TASK.md", "\n开工基线:", td / "start.json", "\n交接快照:", td / "handoff.json")
     if not resume:
         return 0
-    start = read_json(td / "start.json")
-    handoff = read_json(td / "handoff.json")
-    incomplete = False
-    if not start or start.get("phase") != "complete":
-        print("开工基线缺失或未完成，需重建")
-        incomplete = True
+    if not (td / "TASK.md").is_file():
+        print("任务卡缺失，请从原始需求恢复")
+        drift = True
+    if not start or start["phase"] != "complete":
+        print("开工基线缺失或未完成，请核对开工现场")
+        drift = True
     else:
+        check_copies(td, start["watch"])
         relation, paths = committed_paths(root, start["snapshot"]["head"], current["head"])
-        print("开工 → 当前提交:", relation, "路径", paths[:12], f"显示 {min(12,len(paths))}/{len(paths)}")
+        print("开工 → 当前提交:", relation)
+        display_paths("开工至今提交的路径", paths)
         if relation not in ("相同 HEAD", "可比"):
-            incomplete = True
-        prior_status = {(x["path"], x["xy"], x.get("from")) for x in start["snapshot"]["status"]}
-        print("开工时已有修改:", len(prior_status), "项；归属需执行者核实")
+            drift = True
+        display_paths("开工时已有修改", [status_label(x) for x in start["snapshot"]["status"]])
     if not handoff:
-        print("交接待重建；已有开工基线可供复核")
-        return 3
-    old = handoff["snapshot"]
-    if old["worktree"] != str(root) or old["git_common_dir"] != str(common):
-        print("工作树身份变化，暂停接手")
-        return 3
-    if old["branch"] != current["branch"] or old["head"] != current["head"]:
-        print("交接后分支或 HEAD 漂移:", old["branch"], old["head"], "→", current["branch"], current["head"])
-        incomplete = True
-    before = {(x["path"], x["xy"], x.get("from")) for x in old["status"]}
-    after = {(x["path"], x["xy"], x.get("from")) for x in current["status"]}
-    if before != after:
-        print("交接后路径/状态漂移；新增或变更:", sorted(after-before)[:12], "消失:", sorted(before-after)[:12])
-        incomplete = True
-    baseline_by_path = {x["path"]: x for x in start.get("watch", [])} if start else {}
-    for old_entry in handoff["watch"]:
-        rel = old_entry["path"]
-        fresh = watch_entry(root, rel)
-        if old_entry.get("sha256") != fresh.get("sha256") or old_entry["content"] != fresh["content"] or old_entry["index_blob"] != fresh["index_blob"]:
-            print("交接后内容或索引漂移:", rel)
-            incomplete = True
+        print("交接待重建，请确认旧执行者已停写，核对开工记录与当前现场")
+        drift = True
+    else:
+        def rows(snap):
+            return {(x["xy"], x["path"], x.get("from", "")) for x in snap["status"]}
+        before = rows(handoff["snapshot"])
+        after = rows(current)
+        for label, changed in (("新增", after - before), ("消失", before - after)):
+            display_paths("交接后路径/状态漂移 " + label,
+                          [f"{xy} {path}" + (" ← " + src if src else "") for xy, path, src in sorted(changed)])
+        drift |= before != after
+    base = {x["path"]: x for x in (start or {}).get("watch", [])}
+    old = {x["path"]: x for x in (handoff or {}).get("watch", [])}
+    observed = watched_files(root, list(dict.fromkeys([*base, *old])))
+    drifted, changes = [], []
+    for fresh in observed:
+        rel = fresh["path"]
+        if rel in old and file_changed(old[rel], fresh):
+            drifted.append("交接后内容或索引漂移 " + rel)
+            drift = True
+        if rel not in base:
+            changes.append("无开工副本 " + rel)
+        elif file_changed(base[rel], fresh):
+            state_change = (base[rel]["content"], fresh["content"])
+            action = "新增" if state_change[0] == "missing" else "删除" if state_change[1] == "missing" else "变化"
+            changes.append("相对开工的内容或索引" + action + " " + rel)
+        if fresh["content"] == "missing":
+            changes.append("当前缺失 " + rel)
         elif fresh["content"] != "compared":
-            print("内容未比对:", rel, fresh["content"])
-        if rel not in baseline_by_path:
-            print("无开工副本:", rel)
-        elif baseline_by_path[rel].get("sha256") != fresh.get("sha256"):
-            print("相对开工内容已变:", rel)
-    if not handoff["watch"] and before == after:
-        print("仅核对路径/状态；未关注文件的内容须按需核对")
-    return 3 if incomplete else 0
+            changes.append("内容未比对 " + fresh["content"] + " " + rel)
+            drift = True
+    display_paths("关注路径", drifted + changes)
+    print("未关注文件仅核对路径/状态。需要逐字节验收时请查开工副本和对应 Diff。")
+    return 3 if drift else 0
 
 
 LEVELS = {"quick": 0, "standard": 1, "full": 2}
-SECRET_PATTERNS = [
-    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
-    re.compile(r"(?i)\b(token|api[_-]?key|password|secret)\s*[:=]\s*\S+"),
-]
+BEARER = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+")
+SECRET = r"(?:token|api[_-]?key|password|secret)"
+SECRET_VALUE = re.compile(rf"""(?i)(["']?\b{SECRET}["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)""")
 
 
 def redact(line: str) -> str:
-    line = SECRET_PATTERNS[0].sub(r"\1[REDACTED]", line)
-    line = SECRET_PATTERNS[1].sub(lambda m: m.group(1) + "=[REDACTED]", line)
-    return line
+    return SECRET_VALUE.sub(r"\1[REDACTED]", BEARER.sub(r"\1[REDACTED]", line))
+
+
+def safe_command(argv: list[str]) -> list[str]:
+    return ["[REDACTED]" if i and re.fullmatch(rf"(?i)--?{SECRET}", argv[i - 1])
+            else redact(arg) for i, arg in enumerate(argv)]
+
+
+def command(argv: list[str]) -> list[str]:
+    return [sys.executable, *argv[1:]] if argv[0] == "{python}" else argv
+
+
+def validate_check(check: dict, root: Path) -> None:
+    import math
+    cid = check["id"]
+    if "manual" in check:
+        if not isinstance(check["manual"], str) or not check["manual"].strip() or "argv" in check:
+            raise UsageError(f"{cid} 需要人工场景说明，或单独登记 argv")
+    elif "argv" not in check:
+        raise UsageError(f"{cid} 缺少 argv")
+    for field in ("argv", "version_argv", "depends_on"):
+        if field in check:
+            values = check[field]
+            if (not isinstance(values, list) or (field != "depends_on" and not values)
+                    or not all(isinstance(s, str) and s and "\0" not in s for s in values)):
+                raise UsageError(f"{cid} 的 {field} 需要字符串数组")
+    timeout = check.get("timeout", 120)
+    if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
+        raise UsageError(f"{cid} 的 timeout 必须是正有限数")
+    for field, default in (("pass_exit_codes", [0]), ("fail_exit_codes", [1])):
+        codes = check.get(field, default)
+        if not isinstance(codes, list) or not all(type(x) is int and x >= 0 for x in codes):
+            raise UsageError(f"{cid} 的 {field} 需要非负整数数组")
+    if "fail_exit_codes" in check and set(check["fail_exit_codes"]) & set(check.get("pass_exit_codes", [0])):
+        raise UsageError(f"{cid} 的通过和失败退出码重叠")
+    if not isinstance(check.get("cwd", "."), str) or "\0" in check.get("cwd", "."):
+        raise UsageError(f"{cid} 的 cwd 必须是目录路径")
+    cwd = (root / check.get("cwd", ".")).resolve()
+    if not cwd.is_relative_to(root) or not cwd.is_dir():
+        raise UsageError(f"{cid} 的工作目录不存在或位于工作树外")
+    if "diagnostic_regex" in check:
+        try:
+            re.compile(check["diagnostic_regex"])
+        except (TypeError, re.error) as exc:
+            raise UsageError(f"{cid} 的诊断正则无效") from exc
 
 
 def verify_config(root: Path, level: str, names: list[str]) -> list[dict]:
+    from graphlib import CycleError, TopologicalSorter
     config_path = root / ".agentctl" / "verify.json"
     config = read_json(config_path)
     if not isinstance(config, dict) or not isinstance(config.get("profiles"), dict):
         raise UsageError("缺少验证配置: " + str(config_path))
-    unknown = [x for x in names if x not in config["profiles"]]
-    if unknown:
-        raise UsageError("未知配置: " + ", ".join(unknown))
-    found: dict[str, dict] = {}
+    found = {}
     for name in names:
+        if name not in config["profiles"]:
+            raise UsageError("未知配置: " + name)
         profile = config["profiles"][name]
         if not isinstance(profile, list):
             raise UsageError("配置必须是检查列表: " + name)
         for check in profile:
-            if not isinstance(check, dict) or not isinstance(check.get("id"), str):
+            if not isinstance(check, dict) or not isinstance(check.get("id"), str) or not check["id"].strip():
                 raise UsageError("检查缺少 ID: " + name)
-            if check.get("level") not in LEVELS:
-                raise UsageError("检查层级无效: " + check["id"])
-            if LEVELS[check["level"]] > LEVELS[level]:
-                continue
             cid = check["id"]
-            if cid in found:
-                if found[cid] != check:
+            if not isinstance(check.get("level"), str) or check["level"] not in LEVELS:
+                raise UsageError("检查层级无效: " + cid)
+            if LEVELS[check["level"]] <= LEVELS[level]:
+                if cid in found and found[cid] != check:
                     raise UsageError("共享检查 ID 的定义不一致: " + cid)
-                continue
-            if "manual" not in check:
-                argv = check.get("argv")
-                if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-                    raise UsageError("检查 argv 必须是非空参数数组: " + cid)
-            if not isinstance(check.get("timeout", 120), (int, float)) or check.get("timeout", 120) <= 0:
-                raise UsageError("超时必须大于零: " + cid)
-            if not isinstance(check.get("pass_exit_codes", [0]), list):
-                raise UsageError("pass_exit_codes 必须是数组: " + cid)
-            if not all(isinstance(x, int) for x in check.get("pass_exit_codes", [0])):
-                raise UsageError("pass_exit_codes 必须是整数数组: " + cid)
-            for field in ("version_argv", "depends_on"):
-                if field in check and (not isinstance(check[field], list) or not all(isinstance(x, str) and x for x in check[field])):
-                    raise UsageError(field + " 必须是字符串数组: " + cid)
-            if "diagnostic_regex" in check:
-                try:
-                    re.compile(check["diagnostic_regex"])
-                except (TypeError, re.error) as exc:
-                    raise UsageError("诊断正则无效: " + cid) from exc
-            cwd = (root / check.get("cwd", ".")).resolve()
-            if not cwd.is_relative_to(root) or not cwd.is_dir():
-                raise UsageError("检查工作目录不存在或位于工作树外: " + cid)
-            found[cid] = check
-    return list(found.values())
+                validate_check(check, root)
+                found[cid] = check
+    # Missing/unselected prerequisites are reported by the runner without expanding scope.
+    graph = {cid: [dep for dep in chk.get("depends_on", []) if dep in found] for cid, chk in found.items()}
+    try:
+        return [found[cid] for cid in TopologicalSorter(graph).static_order()]
+    except CycleError as exc:
+        raise UsageError("验证依赖成环: " + " → ".join(exc.args[1])) from exc
 
 
-def diagnostics(log: str, check: dict) -> list[dict]:
-    pattern = check.get("diagnostic_regex")
-    regex = re.compile(pattern) if pattern else None
-    out = []
-    for line in log.splitlines():
-        match = regex.search(line) if regex else None
-        if regex and not match:
-            continue
-        if not regex and not re.search(r"(?i)\b(error|fail(?:ed)?|warning)\b", line):
-            continue
-        fields = match.groupdict() if match else {}
-        fields = {k: v for k, v in fields.items() if v is not None}
-        if "line" in fields:
-            fields["line_number"] = fields.pop("line")
-        fields["line"] = line[:2000]
-        fields["fingerprint"] = "|".join(str(fields.get(k, "")) for k in ("rule", "language", "key", "path")) if match else re.sub(r"\bline\s+\d+\b|:\d+(?::\d+)?", ":#", line, flags=re.I)
-        out.append(fields)
-    return out
+def diagnostic(line: str, regex) -> dict | None:
+    match = regex.search(line) if regex else re.search(r"(?i)\b(error|fail(?:ed)?|warning)\b", line)
+    if not match:
+        return None
+    fields = {k: v for k, v in match.groupdict().items() if v is not None}
+    if "line" in fields:
+        fields["line_number"] = fields.pop("line")
+    # Relative paths or keys identify individual findings. Aggregate-only output cannot.
+    if fields.get("path") or fields.get("key"):
+        parts = (fields.get(k, "") for k in ("rule", "language", "key", "path"))
+        fingerprint = "|".join(s.replace("%", "%25").replace("|", "%7C") for s in parts)
+        fields["fingerprint"] = fingerprint
+    fields["line"] = line.rstrip("\r\n")
+    return fields
 
 
-def run_check(root: Path, check: dict, run_dir: Path) -> dict:
+def stop_check(proc):
+    # POSIX check commands get their own process group. On Windows only the process is owned.
+    if os.name == "nt":
+        proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    proc.wait()
+
+
+def run_check(root: Path, check: dict, run_dir: Path, unmet: list[str]) -> dict:
     cid = check["id"]
-    result = {"id": cid, "status": "NOT_RUN", "raw_exit": None, "reason": None,
-              "command": check.get("argv"), "duration_s": 0, "diagnostics": []}
-    if check.get("manual"):
-        result["reason"] = "必需人工验证: " + str(check["manual"])
-        return result
-    argv = check["argv"]
     cwd = (root / check.get("cwd", ".")).resolve()
+    argv = command(check["argv"]) if "argv" in check else []
+    result = {"id": cid, "status": "NOT_RUN", "raw_exit": None, "reason": None, "cwd": str(cwd),
+              "command": safe_command(argv), "duration_s": 0, "diagnostics": []}
+    if unmet or "manual" in check:
+        result["reason"] = "依赖未通过或未选择: " + ", ".join(unmet) if unmet else "必需人工验证: " + check["manual"]
+        return result
     log_path = run_dir / (sha(cid.encode())[:16] + ".log")
     result["log"] = str(log_path)
     started = time.monotonic()
-    creation = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    timeout = check.get("timeout", 120)
     try:
-        with log_path.open("w", encoding="utf-8", newline="\n") as logfile:
-            p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, encoding="utf-8", errors="replace", **creation)
-            reader_error = []
-
-            def stream():
-                try:
-                    assert p.stdout is not None
-                    for line in p.stdout:
-                        safe = redact(line)
-                        logfile.write(safe)
-                        result["diagnostics"].extend(diagnostics(safe, check))
-                    logfile.flush()
-                except Exception as exc:
-                    reader_error.append(str(exc))
-
-            reader = threading.Thread(target=stream, daemon=True)
-            reader.start()
-            try:
-                p.wait(timeout=check.get("timeout", 120))
-            except subprocess.TimeoutExpired:
-                if os.name == "nt":
-                    p.kill()
-                else:
-                    os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
-                result["reason"] = "超时；只终止本次启动的进程组，测试输出仍需核对"
-            reader.join(timeout=10)
-            if reader.is_alive() or reader_error:
-                result["reason"] = "日志读取未完成: " + (reader_error[0] if reader_error else "读取线程未退出")
-            result["raw_exit"] = p.returncode
-            if result["reason"] is None:
-                result["status"] = "PASS" if p.returncode in check.get("pass_exit_codes", [0]) else "FAIL"
-    except FileNotFoundError:
-        result["reason"] = "已登记的检查工具缺失: " + argv[0]
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                start_new_session=os.name != "nt",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     except OSError as exc:
-        result["reason"] = "运行错误: " + str(exc)
-    result["duration_s"] = round(time.monotonic() - started, 3)
+        result["reason"] = f"无法启动 {argv[0]}: {exc}"
+        return result
+
+    regex = re.compile(check["diagnostic_regex"]) if "diagnostic_regex" in check else None
+    items, reader_error = [], []
+
+    def stream():
+        try:
+            with proc.stdout as output, log_path.open("w", encoding="utf-8", newline="\n") as logfile:
+                for line in output:
+                    safe = redact(line)
+                    logfile.write(safe)
+                    item = diagnostic(safe, regex)
+                    if item is not None:
+                        items.append(item)
+        except (OSError, ValueError) as exc:
+            reader_error.append(str(exc))
+
+    reader = threading.Thread(target=stream, daemon=True)
+    reader.start()
+    try:
+        proc.wait(timeout=timeout)
+        reader.join(max(0, started + timeout - time.monotonic()))
+        if reader.is_alive():
+            raise subprocess.TimeoutExpired(argv, timeout)
+    except subprocess.TimeoutExpired:
+        stop_check(proc)
+        reader.join(0.5)
+        result["reason"] = "超时，已终止本次检查。后台子进程和测试输出仍需核对。"
+    except BaseException:
+        stop_check(proc)
+        reader.join(0.5)
+        raise
+    result.update(raw_exit=proc.returncode, duration_s=round(time.monotonic() - started, 3),
+                  diagnostics=items.copy())
+    if not result["reason"]:
+        if reader_error:
+            result["reason"] = "未能读取完整日志: " + reader_error[0]
+        elif proc.returncode in check.get("pass_exit_codes", [0]):
+            result["status"] = "PASS"
+        elif proc.returncode in check.get("fail_exit_codes", [1]):
+            result["status"] = "FAIL"
+        else:
+            result["reason"] = f"工具退出码 {proc.returncode} 未登记，需复核日志"
     return result
 
 
 def tool_version(root: Path, check: dict) -> str | None:
-    argv = check.get("version_argv")
-    if not argv:
+    if not check.get("version_argv"):
         return None
     try:
-        p = subprocess.run(argv, cwd=(root / check.get("cwd", ".")).resolve(),
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5,
-                           text=True, encoding="utf-8", errors="replace")
+        p = subprocess.run(command(check["version_argv"]), cwd=(root / check.get("cwd", ".")).resolve(),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=5, text=True, encoding="utf-8", errors="replace")
         value = redact(p.stdout.strip())[:500]
-        return value if p.returncode == 0 and value else "版本无法取得"
+        return value if p.returncode == 0 and value else None
     except (OSError, subprocess.TimeoutExpired):
-        return "版本无法取得"
+        return None
+
+
+def diagnostic_counts(checks: list[dict]) -> Counter:
+    return Counter(r["id"] + "|" + d["fingerprint"]
+                   for r in checks for d in r["diagnostics"] if d.get("fingerprint"))
+
+
+def compare_reports(report: dict, old: dict | None, baseline: str) -> dict:
+    comparison = {"run_id": baseline, "comparable": False}
+    if not old or not isinstance(old, dict):
+        return dict(comparison, reason="开工报告缺失或未完成，无法归因")
+    if not isinstance(old.get("snapshot"), dict) or not isinstance(old.get("profiles"), list) or not all(
+            isinstance(name, str) for name in old["profiles"]):
+        return dict(comparison, reason="开工报告格式不完整，无法归因")
+    for field in ("worktree", "git_common_dir"):
+        if old.get("snapshot", {}).get(field) != report["snapshot"][field]:
+            return dict(comparison, reason="工作树不同，无法归因")
+    if old.get("level") != report["level"] or sorted(old.get("profiles", [])) != sorted(report["profiles"]):
+        return dict(comparison, reason="验证范围不同，无法归因")
+    try:
+        for side in (old["checks"], report["checks"]):
+            if not side or any(r["status"] not in ("PASS", "FAIL") or not r.get("tool_version")
+                               or r.get("tool_version") == "版本无法取得" for r in side):
+                return dict(comparison, reason="缺少完整检查或工具版本，无法归因")
+            for r in side:
+                if (r["status"] == "FAIL" and not r["diagnostics"]) or any(
+                        not (d.get("key") or d.get("path")) or not d.get("fingerprint") for d in r["diagnostics"]):
+                    return dict(comparison, reason="缺少可定位的逐项诊断，无法归因")
+        def identity(side):
+            return {r["id"]: (r["config_sha256"], r["tool_version"]) for r in side}
+        if identity(old["checks"]) != identity(report["checks"]):
+            return dict(comparison, reason="检查定义或工具版本有变化，无法归因")
+        before, after = diagnostic_counts(old["checks"]), diagnostic_counts(report["checks"])
+    except (KeyError, TypeError, AttributeError):
+        return dict(comparison, reason="开工报告格式不完整，无法归因")
+    return dict(comparison, comparable=True, existing=dict(before & after),
+                new=dict(after - before), resolved=dict(before - after))
+
+
+def report_samples(report: dict) -> None:
+    comparison = report.get("baseline", {})
+    new = Counter(comparison.get("new", {}))
+    if comparison.get("comparable"):
+        print("基线比较", *(f"{label} {sum(comparison[key].values())}"
+              for label, key in (("原有", "existing"), ("新增", "new"), ("已修复", "resolved"))))
+    elif comparison:
+        print(comparison["reason"])
+    fresh, other = [], []
+    for r in report["checks"]:
+        for item in r["diagnostics"]:
+            key = r["id"] + "|" + item.get("fingerprint", "")
+            label = r["id"]
+            group = other
+            if new[key]:
+                new[key] -= 1
+                label = "新增 " + label
+                group = fresh
+            if len(group) < 8:
+                line = item["line"]
+                group.append((label, line[:300] + ("…（已截断）" if len(line) > 300 else "")))
+    samples = (fresh + other)[:8]
+    for label, line in samples:
+        print(" 诊断:", label, line)
+    print(f"诊断显示 {len(samples)}/{report['diagnostic_count']}")
 
 
 def verify(root: Path, common: Path, state: Path, level: str, names: list[str], task: str | None,
            baseline: str | None) -> int:
-    checks = verify_config(root, level, names)  # Validate before running anything.
+    names = list(dict.fromkeys(names))
+    checks = verify_config(root, level, names)
     if task:
-        task_dir(state, task)
+        td = task_dir(state, task)
+        start = task_record(td / "start.json")
+        if start:
+            assert_owner(start, root, common)
+    runs = state_child(state, "runs")
     old = None
     if baseline:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", baseline):
             raise UsageError("基线运行编号无效")
-        old = read_json(state / "runs" / baseline / "summary.json")
-        if not old:
-            raise UsageError("基线运行不存在: " + baseline)
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
-    run_dir = state / "runs" / run_id
+        source = state_child(state, "runs", baseline, "summary.json")
+        try:
+            old = read_json(source)
+        except UsageError:
+            old = None
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
+    run_dir = runs / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     snap = snapshot(root, common)
-    results = []
+    results = {}
     for check in checks:
-        deps = check.get("depends_on", [])
-        unmet = [x for x in deps if not any(y["id"] == x and y["status"] == "PASS" for y in results)]
-        if unmet:
-            results.append({"id": check["id"], "status": "NOT_RUN", "raw_exit": None,
-                            "reason": "依赖未通过: " + ", ".join(unmet), "diagnostics": []})
-        else:
-            results.append(run_check(root, check, run_dir))
-        results[-1]["tool_version"] = tool_version(root, check) if results[-1]["status"] in ("PASS", "FAIL") else None
-        results[-1]["config_sha256"] = sha(json.dumps(check, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-    failed = any(x["status"] == "FAIL" for x in results)
-    incomplete = not results or any(x["status"] == "NOT_RUN" for x in results)
-    code = 1 if failed else 3 if incomplete else 0
-    all_diag = [{"check": r["id"], **d} for r in results for d in r["diagnostics"]]
+        unmet = [x for x in check.get("depends_on", []) if results.get(x, {}).get("status") != "PASS"]
+        result = run_check(root, check, run_dir, unmet)
+        result["tool_version"] = tool_version(root, check) if result["status"] in ("PASS", "FAIL") else None
+        result["config_sha256"] = sha(json.dumps(check, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        results[check["id"]] = result
+    statuses = {r["status"] for r in results.values()}
+    code = 1 if "FAIL" in statuses else 0 if statuses == {"PASS"} else 3
     report = {"run_id": run_id, "created_at": now(), "task": task, "profiles": names,
-              "level": level, "snapshot": snap, "status": "FAIL" if failed else "INCOMPLETE" if incomplete else "PASS",
-              "exit_code": code, "checks": results, "diagnostic_count": len(all_diag)}
-    if old:
-        versions_known = all(x.get("tool_version") not in (None, "版本无法取得") for x in results if x.get("command"))
-        compatible = (versions_known and old.get("profiles") == names and old.get("level") == level
-                      and old.get("snapshot", {}).get("git_common_dir") == str(common)
-                      and [(x["id"], x.get("config_sha256"), x.get("tool_version")) for x in old.get("checks", [])]
-                      == [(x["id"], x.get("config_sha256"), x.get("tool_version")) for x in results])
-        report["baseline"] = {"run_id": baseline, "comparable": compatible}
-        if compatible:
-            old_counts = Counter(r["id"] + "|" + d["fingerprint"] for r in old["checks"] for d in r.get("diagnostics", []))
-            new_counts = Counter(d["check"] + "|" + d["fingerprint"] for d in all_diag)
-            report["baseline"].update({"new": dict(new_counts - old_counts), "resolved": dict(old_counts - new_counts)})
-        else:
-            report["baseline"]["reason"] = "项目、配置、工具版本、层级或检查集合不同，无法归因"
-    atomic_json(run_dir / "summary.json", report)
+              "level": level, "snapshot": snap, "status": {0: "PASS", 1: "FAIL", 3: "INCOMPLETE"}[code],
+              "exit_code": code, "checks": list(results.values()),
+              "diagnostic_count": sum(len(r["diagnostics"]) for r in results.values())}
+    if not checks:
+        report["reason"] = "所选层级和配置未登记检查"
+    if baseline:
+        report["baseline"] = compare_reports(report, old, baseline)
+    target = run_dir / "summary.json"
+    atomic_json(target, report)
     print("运行:", run_id, "结果:", report["status"], "退出码:", code)
-    for r in results:
-        print(" ", r["id"], r["status"], r.get("reason") or "")
-    for d in all_diag[:8]:
-        print(" 诊断:", d["check"], d["line"][:300] + ("…" if len(d["line"]) > 300 else ""))
-    print(f"诊断显示 {min(8,len(all_diag))}/{len(all_diag)}；完整证据: {run_dir / 'summary.json'}")
-    if old:
-        print("基线:", report["baseline"])
+    if "reason" in report:
+        print(report["reason"])
+    for r in results.values():
+        print(" ", r["id"], r["status"], r["reason"] or "")
+    report_samples(report)
+    print("完整证据:", target)
     return code
 
 
@@ -612,4 +856,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main())

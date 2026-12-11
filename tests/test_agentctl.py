@@ -36,7 +36,7 @@ class AgentCtlTests(unittest.TestCase):
     def cli(self, *args, cwd=None):
         env = {**os.environ, "AGENT_STATE_DIR": str(self.state)}
         return subprocess.run([sys.executable, str(TOOL), *args], cwd=cwd or self.repo,
-                              env=env, capture_output=True, text=True)
+                              env=env, capture_output=True, text=True, encoding="utf-8")
 
     def task_dir(self):
         return self.state / "tasks" / "LOC-07"
