@@ -14,7 +14,18 @@ cd /workspace/agent-collab
 
 ## 将工具带到 Windows
 
-解压整个工具包。需要 Python 3.11 或更高版本、Git 和一个目标项目的 Git 工作树。先在解压后的目录打开 PowerShell，自检可直接运行。
+下载并解压 `agent-collab.zip`，在解压后的 `agent-collab` 文件夹中打开 PowerShell，运行安装脚本。脚本检查 Python 3.11+、Git 和离线自检，然后复制到当前用户的 `%LOCALAPPDATA%\Programs\AgentCollab`，建立 `agentctl` 命令入口并加入用户 PATH。新开的终端会读取更新后的 PATH。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1
+& "$env:LOCALAPPDATA\Programs\AgentCollab\agentctl.cmd" --help
+```
+
+安装完成后，在自己的 Git 项目目录使用 `agentctl brief`。若当前终端尚未读取新的 PATH，可运行 `& "$env:LOCALAPPDATA\Programs\AgentCollab\agentctl.cmd" brief`。云端安装包无法直接修改你的 Windows 文件，必须在 Windows 上执行脚本。首次接入项目时按下文配置规则和验证器。
+
+### 直接从解压目录运行
+
+需要 Python 3.11 或更高版本、Git 和一个目标项目的 Git 工作树。在解压后的目录打开 PowerShell，自检可直接运行。
 
 ```powershell
 $pythonExe = (Get-Command python).Source
