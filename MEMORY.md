@@ -38,3 +38,4 @@
 - 验证：`git fetch origin main` 取得 25bfd0ac9a3ca560138d4473e573be281cfbb221；`git reset --mixed origin/main` 后 `git status --short` 无输出；`python agentctl.py --help` 退出码 0；`git push -u origin main` 退出码 0，输出 Everything up-to-date；`git diff --check` 无输出。
 - 踩坑：初次 HTTPS 查询曾遇 TLS 连接中断，重试时指定 `http.sslBackend=openssl` 成功。原有记录关于“本地没有 Git 根”的描述是当时事实，现已过时。
 - 下次注意：后续在此目录可以使用 Git 状态、提交和推送；运行 brief/checkpoint/verify 时需处在实际目标项目的 Git 工作树，并核对该项目规则。符号链接测试仍未在支持该功能的环境补测。
+- 补充验证：接入 Git 后运行 `python agentctl.py verify standard tools`，退出码 0，tools.syntax 与 tools.tests 均 PASS；报告编号 `20261212T193857Z-934a9f1b7b9f`（UTC 编号）。
