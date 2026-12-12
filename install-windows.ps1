@@ -9,18 +9,22 @@ $installDir = Join-Path $env:LOCALAPPDATA 'Programs\AgentCollab'
 $pythonExe = $null
 $pythonCommand = $null
 try {
-    $pythonExe = (& py -3 -c 'import sys; print(sys.executable if sys.version_info >= (3, 11) else "")' 2>$null | Select-Object -First 1)
+    $pythonExe = (& py -3 -c 'import sys; print(sys.executable); sys.exit(sys.version_info < (3, 11))' 2>$null | Select-Object -First 1)
     if ($LASTEXITCODE -eq 0 -and $pythonExe) {
         $pythonCommand = 'py -3'
+    } else {
+        $pythonExe = $null
     }
 } catch {
     $pythonExe = $null
 }
 if (-not $pythonExe) {
     try {
-        $pythonExe = (& python -c 'import sys; print(sys.executable if sys.version_info >= (3, 11) else "")' 2>$null | Select-Object -First 1)
+        $pythonExe = (& python -c 'import sys; print(sys.executable); sys.exit(sys.version_info < (3, 11))' 2>$null | Select-Object -First 1)
         if ($LASTEXITCODE -eq 0 -and $pythonExe) {
             $pythonCommand = 'python'
+        } else {
+            $pythonExe = $null
         }
     } catch {
         $pythonExe = $null
