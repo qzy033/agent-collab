@@ -56,6 +56,7 @@
 - agentctl.py:734 与 agentctl.py:800：比较身份仅含检查配置哈希与版本输出。临时 checker.py 从输出 error existing 并退出 1 改为 pass，配置和 Python 版本不变；compare_reports 仍输出 comparable=True、resolved 包含旧问题。建议支持登记检查器及规则文件摘要，版本命令须反映实际检查器版本，证据不足时拒绝作修复归因。
 - 2026-12-13：agentctl.py 校验展开后的默认退出码集合不相交；诊断只有稳定 `key` 才生成指纹；`identity_files` 在检查前后计算 SHA-256，比较新版报告、配置、版本和身份文件摘要，不满足条件时拒绝归因。对应测试在 tests/test_review.py，现有基线测试和试点测试已补充身份文件。
 - 2026-12-13：README.md 与 verify.example.json 说明并示范新配置。执行 `python -m unittest discover -s tests -v`，退出码 0，20 项中 19 项通过、1 项跳过（symlinks unavailable），耗时 19.336 秒。
+- 2026-12-13：本地目录已接入 Git，main 跟踪 origin/main；接入后工作树无差异。`python agentctl.py --help` 与 `git push -u origin main` 均退出 0，推送显示 Everything up-to-date。
 
 ## §6 缺口与下一步
 
@@ -63,10 +64,11 @@
 - 后续在支持符号链接的 Windows 环境补测跳过项；实测安装、重装、PATH 与启动解释器一致性。
 - Windows 超时目前只终止直接进程（agentctl.py:617），代码已有子进程提示；建议后续验证孙进程清理并考虑 Job Object。本轮未做进程树实测。
 - 未运行安装器，未变更用户 PATH；未运行实际 Codex/DSH 双会话或真实游戏项目。
-- 当前无 Git 根，选择 AGENTS.md 允许的 unittest 命令，没有运行要求 Git 工作树的 agentctl verify。
+- 2026-12-12 无 Git 根时选择 AGENTS.md 允许的 unittest 命令；2026-12-13 已接入 Git，尚未重新运行本仓库的 agentctl verify。
 
 ## §7 需求变更记录
 
 - 2026-12-12：无需求变更。按个人规则新增两份项目记录；工具源码与测试文件未修改。
 - 2026-12-13：用户授权修复并要求详细使用说明；原审查结论保留为历史，新增实现与验证证据。
 - 2026-12-13：用户要求推送 Git；本地是 ZIP 解压目录，无 `.git`，目标远端核实为 qzy033/agent-collab，使用 GitHub 连接器提交并快进更新 main。
+- 2026-12-13：用户明确希望本机能运行 `git push`；已在本地创建 Git 元数据并设 main 跟踪 origin/main，接入时程序文件与远端一致。

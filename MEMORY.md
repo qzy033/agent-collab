@@ -30,3 +30,11 @@
 - 验证：GitHub 连接器列出 qzy033/agent-collab，拥有 push 权限；远端 main 在准备时指向 87fec07360ce30c6adc6851fa41efcbf88fb3344。发布结果以本次最终回复的远端 SHA 为准。
 - 踩坑：`git ls-remote` 访问 github.com 时 TLS 连接异常；改用已连接的 GitHub 工具提交。未把其他同名公开仓库当成目标。
 - 下次注意：本地目录仍无 Git 元数据；后续若要正常运行 git status/push，应从远端重新 clone 或为本地目录建立受控 Git 工作树。
+
+## 2026-12-13 03:38 — 本地目录接入 Git 并验证推送
+
+- 改动：在 E:\project\agent-collab-main 建立 .git，设置 origin 为 qzy033/agent-collab，main 跟踪 origin/main；更新 PROJECT_STRUCTURE.md 与本条记录。程序源码未因接入 Git 而变化。
+- 原因：用户明确希望在本地运行 git push，并询问本地运行是否受影响。
+- 验证：`git fetch origin main` 取得 25bfd0ac9a3ca560138d4473e573be281cfbb221；`git reset --mixed origin/main` 后 `git status --short` 无输出；`python agentctl.py --help` 退出码 0；`git push -u origin main` 退出码 0，输出 Everything up-to-date；`git diff --check` 无输出。
+- 踩坑：初次 HTTPS 查询曾遇 TLS 连接中断，重试时指定 `http.sslBackend=openssl` 成功。原有记录关于“本地没有 Git 根”的描述是当时事实，现已过时。
+- 下次注意：后续在此目录可以使用 Git 状态、提交和推送；运行 brief/checkpoint/verify 时需处在实际目标项目的 Git 工作树，并核对该项目规则。符号链接测试仍未在支持该功能的环境补测。
