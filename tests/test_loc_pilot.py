@@ -27,6 +27,7 @@ class LocPilot(unittest.TestCase):
             checks = [{"id": "loc." + mode, "level": "standard",
                        "argv": [sys.executable, "check.py", mode],
                        "version_argv": [sys.executable, "check.py", "--version"],
+                       "identity_files": ["check.py"],
                        "diagnostic_regex": r"^error key=(?P<key>\S+) rule=(?P<rule>.*)$"}
                       for mode in ("key", "bytes")]
             (self.repo / ".agentctl").mkdir()

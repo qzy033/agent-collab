@@ -539,7 +539,7 @@ def validate_check(check: dict, root: Path) -> None:
             raise UsageError(f"{cid} 需要人工场景说明，或单独登记 argv")
     elif "argv" not in check:
         raise UsageError(f"{cid} 缺少 argv")
-    for field in ("argv", "version_argv", "depends_on"):
+    for field in ("argv", "version_argv", "depends_on", "identity_files"):
         if field in check:
             values = check[field]
             if (not isinstance(values, list) or (field != "depends_on" and not values)
@@ -552,13 +552,18 @@ def validate_check(check: dict, root: Path) -> None:
         codes = check.get(field, default)
         if not isinstance(codes, list) or not all(type(x) is int and x >= 0 for x in codes):
             raise UsageError(f"{cid} 的 {field} 需要非负整数数组")
-    if "fail_exit_codes" in check and set(check["fail_exit_codes"]) & set(check.get("pass_exit_codes", [0])):
+    if set(check.get("fail_exit_codes", [1])) & set(check.get("pass_exit_codes", [0])):
         raise UsageError(f"{cid} 的通过和失败退出码重叠")
     if not isinstance(check.get("cwd", "."), str) or "\0" in check.get("cwd", "."):
         raise UsageError(f"{cid} 的 cwd 必须是目录路径")
     cwd = (root / check.get("cwd", ".")).resolve()
     if not cwd.is_relative_to(root) or not cwd.is_dir():
         raise UsageError(f"{cid} 的工作目录不存在或位于工作树外")
+    for value in check.get("identity_files", []):
+        path = Path(value)
+        target = (root / path).resolve()
+        if path.is_absolute() or path.drive or not target.is_relative_to(root) or not target.is_file():
+            raise UsageError(f"{cid} 的 identity_files 必须是工作树内存在的相对文件路径: {value}")
     if "diagnostic_regex" in check:
         try:
             re.compile(check["diagnostic_regex"])
@@ -605,8 +610,8 @@ def diagnostic(line: str, regex) -> dict | None:
     fields = {k: v for k, v in match.groupdict().items() if v is not None}
     if "line" in fields:
         fields["line_number"] = fields.pop("line")
-    # Relative paths or keys identify individual findings. Aggregate-only output cannot.
-    if fields.get("path") or fields.get("key"):
+    # A path identifies a file, not an individual finding. The adapter must supply a stable key.
+    if fields.get("key"):
         parts = (fields.get(k, "") for k in ("rule", "language", "key", "path"))
         fingerprint = "|".join(s.replace("%", "%25").replace("|", "%7C") for s in parts)
         fields["fingerprint"] = fingerprint
@@ -710,10 +715,29 @@ def diagnostic_counts(checks: list[dict]) -> Counter:
                    for r in checks for d in r["diagnostics"] if d.get("fingerprint"))
 
 
+def identity_files(root: Path, check: dict) -> dict | None:
+    """Hash explicitly declared checker/rule files, never the scanned input files."""
+    if not check.get("identity_files"):
+        return None
+    digests = {}
+    try:
+        for value in check["identity_files"]:
+            target = (root / value).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                return None
+            with target.open("rb") as source:
+                digests[value] = hashlib.file_digest(source, "sha256").hexdigest()
+    except OSError:
+        return None
+    return digests
+
+
 def compare_reports(report: dict, old: dict | None, baseline: str) -> dict:
     comparison = {"run_id": baseline, "comparable": False}
     if not old or not isinstance(old, dict):
         return dict(comparison, reason="开工报告缺失或未完成，无法归因")
+    if old.get("identity_version") != 2 or report.get("identity_version") != 2:
+        return dict(comparison, reason="报告缺少新版身份凭据，请重新建立基线")
     if not isinstance(old.get("snapshot"), dict) or not isinstance(old.get("profiles"), list) or not all(
             isinstance(name, str) for name in old["profiles"]):
         return dict(comparison, reason="开工报告格式不完整，无法归因")
@@ -728,13 +752,15 @@ def compare_reports(report: dict, old: dict | None, baseline: str) -> dict:
                                or r.get("tool_version") == "版本无法取得" for r in side):
                 return dict(comparison, reason="缺少完整检查或工具版本，无法归因")
             for r in side:
+                if not r.get("identity_files_sha256"):
+                    return dict(comparison, reason="检查器身份文件未登记、不可读取或运行中变化，无法归因")
                 if (r["status"] == "FAIL" and not r["diagnostics"]) or any(
-                        not (d.get("key") or d.get("path")) or not d.get("fingerprint") for d in r["diagnostics"]):
+                        not d.get("key") or not d.get("fingerprint") for d in r["diagnostics"]):
                     return dict(comparison, reason="缺少可定位的逐项诊断，无法归因")
         def identity(side):
-            return {r["id"]: (r["config_sha256"], r["tool_version"]) for r in side}
+            return {r["id"]: (r["config_sha256"], r["tool_version"], r["identity_files_sha256"]) for r in side}
         if identity(old["checks"]) != identity(report["checks"]):
-            return dict(comparison, reason="检查定义或工具版本有变化，无法归因")
+            return dict(comparison, reason="检查定义、工具版本或身份文件有变化，无法归因")
         before, after = diagnostic_counts(old["checks"]), diagnostic_counts(report["checks"])
     except (KeyError, TypeError, AttributeError):
         return dict(comparison, reason="开工报告格式不完整，无法归因")
@@ -795,13 +821,16 @@ def verify(root: Path, common: Path, state: Path, level: str, names: list[str], 
     results = {}
     for check in checks:
         unmet = [x for x in check.get("depends_on", []) if results.get(x, {}).get("status") != "PASS"]
+        before_identity = identity_files(root, check)
         result = run_check(root, check, run_dir, unmet)
         result["tool_version"] = tool_version(root, check) if result["status"] in ("PASS", "FAIL") else None
+        after_identity = identity_files(root, check)
+        result["identity_files_sha256"] = before_identity if before_identity == after_identity else None
         result["config_sha256"] = sha(json.dumps(check, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         results[check["id"]] = result
     statuses = {r["status"] for r in results.values()}
     code = 1 if "FAIL" in statuses else 0 if statuses == {"PASS"} else 3
-    report = {"run_id": run_id, "created_at": now(), "task": task, "profiles": names,
+    report = {"run_id": run_id, "created_at": now(), "identity_version": 2, "task": task, "profiles": names,
               "level": level, "snapshot": snap, "status": {0: "PASS", 1: "FAIL", 3: "INCOMPLETE"}[code],
               "exit_code": code, "checks": list(results.values()),
               "diagnostic_count": sum(len(r["diagnostics"]) for r in results.values())}

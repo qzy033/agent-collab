@@ -133,10 +133,13 @@ class AgentCtlTests(unittest.TestCase):
         cfg = self.repo / ".agentctl" / "verify.json"
         cfg.parent.mkdir()
         checker = self.repo / "checker.py"
-        checker.write_text("print('error: loc: old')\nraise SystemExit(1)\n", encoding="utf-8")
+        checker.write_text("print(open('findings.txt').read())\nraise SystemExit(1)\n", encoding="utf-8")
+        findings = self.repo / "findings.txt"
+        findings.write_text("error: loc: old\n", encoding="utf-8")
         checks = {"profiles": {"loc": [
             {"id": "loc.keys", "level": "standard", "argv": [sys.executable, "checker.py"],
              "version_argv": [sys.executable, "-c", "print('v1')"],
+             "identity_files": ["checker.py"],
              "diagnostic_regex": "error: (?P<rule>[^:]+): (?P<key>.+)"},
             {"id": "loc.game", "level": "full", "manual": "check game"},
         ]}}
@@ -144,7 +147,7 @@ class AgentCtlTests(unittest.TestCase):
         first = self.cli("verify", "standard", "loc")
         self.assertEqual(first.returncode, 1, first.stderr)
         old_run = first.stdout.split("运行: ")[1].split()[0]
-        checker.write_text("print('error: loc: old')\nprint('error: loc: new')\nraise SystemExit(1)\n", encoding="utf-8")
+        findings.write_text("error: loc: old\nerror: loc: new\n", encoding="utf-8")
         second = self.cli("verify", "standard", "loc", "--baseline", old_run)
         self.assertEqual(second.returncode, 1, second.stderr)
         new_run = second.stdout.split("运行: ")[1].split()[0]
