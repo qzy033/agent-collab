@@ -26,3 +26,7 @@ Select configured profiles appropriate to the change, for example `agentctl veri
 Record completed work, evidence, risks and the next step in the card, then run `agentctl checkpoint handoff ID` and check its output. On resume, run `agentctl brief --task ID --resume`, read the card and handoff, and compare the actual branch, HEAD, index, worktree and watched files before editing. If the state differs or handoff is missing, reconcile it instead of assuming the snapshot is current.
 
 Update project documentation when behavior changes. If multiple agents are used, give them non-overlapping scopes and explicit outputs, then integrate and review independently. These are agent-guided steps, not automatic hooks; they do not replace project-specific tests or authorization. See the AgentCollab README for configuration and recovery details.
+
+If the user asks to resume without an ID, resolve the state directory from the project rules and inspect candidate task cards and handoff metadata read-only. Ask which task if the target is ambiguous; do not infer intent from recency unless the user requested the latest. Once identified, use its ID in the CLI. Report a completed task rather than silently reopening it.
+
+Treat a nonzero or incomplete resume comparison, including a missing comparable HEAD, as unresolved evidence. Inspect and report the limitation; watched hashes or status alone do not prove that the entire workspace is unchanged.
