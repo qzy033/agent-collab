@@ -195,5 +195,27 @@ class AgentCtlTests(unittest.TestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), '{"old": true}')
 
 
+    def test_scope_checks_rename_origin_and_untracked(self):
+        self.git("mv", "rename me.txt", "within.txt")
+        (self.repo / "within-new.txt").write_text("new", encoding="utf-8")
+        result = self.cli("scope", "--allow", "within.txt", "--allow", "within-new.txt")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["outside_scope"], ["rename me.txt"])
+        self.assertIn("within-new.txt", [item["path"] for item in report["status"]])
+        result = self.cli("scope", "--allow", "within.txt", "--allow", "within-new.txt", "--allow", "rename me.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outside_scope"], [])
+        self.assertEqual(self.cli("scope", "--allow", "../outside").returncode, 2)
+
+    def test_scope_directory_boundary(self):
+        (self.repo / "src").mkdir()
+        (self.repo / "src-other").mkdir()
+        (self.repo / "src" / "inside.txt").write_text("in", encoding="utf-8")
+        (self.repo / "src-other" / "outside.txt").write_text("out", encoding="utf-8")
+        result = self.cli("scope", "--allow", "src")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outside_scope"], ["src-other/outside.txt"])
+
 if __name__ == "__main__":
     unittest.main()

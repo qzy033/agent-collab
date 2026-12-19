@@ -850,9 +850,28 @@ def verify(root: Path, common: Path, state: Path, level: str, names: list[str], 
     return code
 
 
+def review_scope(root: Path, allowed: list[str]) -> int:
+    prefixes = []
+    for raw in allowed:
+        value = raw.replace("\\", "/").rstrip("/")
+        if not value or value.startswith("/") or ":" in value.split("/")[0] or any(part in ("", ".", "..") for part in value.split("/")):
+            raise UsageError("scope paths must be relative, non-empty and contain no dot segments")
+        prefixes.append(value)
+    records = status_records(root)
+    outside = []
+    for record in records:
+        for path in (record["path"], record.get("from")):
+            if path is not None and not any(path == p or path.startswith(p + "/") for p in prefixes):
+                outside.append(path)
+    print(json.dumps({"status": records, "outside_scope": outside}, ensure_ascii=True, indent=2))
+    print("Includes pre-existing changes; does not review content, ignored files or commits.", file=sys.stderr)
+    return 1 if outside else 0
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    p_scope = sub.add_parser("scope")
+    p_scope.add_argument("--allow", action="append", required=True)
     p_brief = sub.add_parser("brief")
     p_brief.add_argument("--task")
     p_brief.add_argument("--resume", action="store_true")
@@ -868,6 +887,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         root, common = worktree()
+        if args.command == "scope":
+            return review_scope(root, args.allow)
+
         state = state_root(common)
         if args.command == "brief":
             return brief(root, common, state, args.task, args.resume)
